@@ -270,6 +270,7 @@ final class SheetsSavedStateTests: XCTestCase {
         XCTAssertEqual(loaded.accessLimitDay, "2026-01-01")
         XCTAssertEqual(loaded.sleepStagesThrough, "2026-12-20")
         XCTAssertNil(loaded.workoutMetricsThrough)
+        XCTAssertNil(loaded.bloodPressureThrough)
         XCTAssertEqual(loaded.unreadDays, ["2026-12-19"])
         XCTAssertFalse(loaded.progress.workoutsRefill)
         XCTAssertNil(loaded.gregorianDates)
@@ -280,6 +281,7 @@ final class SheetsSavedStateTests: XCTestCase {
         progress.lastWrittenDay = "2026-12-22"; progress.workoutsRefill = true
         progress.unreadDays = ["2026-12-20"]; progress.sleepStagesThrough = "2026-12-21"
         progress.workoutMetricsThrough = "2026-12-22"
+        progress.bloodPressureThrough = "2026-12-23"
         saved.record(progress)
         saved.save()
         let loaded = try XCTUnwrap(SheetsDestinationState.load())
@@ -287,17 +289,57 @@ final class SheetsSavedStateTests: XCTestCase {
         XCTAssertEqual(loaded.progress.unreadDays, ["2026-12-20"])
         XCTAssertEqual(loaded.progress.sleepStagesThrough, "2026-12-21")
         XCTAssertEqual(loaded.progress.workoutMetricsThrough, "2026-12-22")
+        XCTAssertEqual(loaded.progress.bloodPressureThrough, "2026-12-23")
         XCTAssertTrue(loaded.progress.workoutsRefill)
         XCTAssertEqual(loaded.gregorianDates, true)
     }
 
     func testNewSheetKeepsTheFoodChoiceAndDisconnectDoesNot() {
-        var saved = state(); saved.nutritionEnabled = true; saved.save()
+        var saved = state()
+        saved.nutritionEnabled = true
+        saved.bloodPressureEnabled = true
+        saved.runningDynamicsEnabled = true
+        saved.save()
         SheetsDestinationState.clearForNewSheet()   // the pass finds the sheet gone
         SheetsDestinationState.clearForNewSheet()   // then the person taps Create a new sheet
         XCTAssertNil(SheetsDestinationState.load())
         XCTAssertTrue(SheetsDestinationState.keepsNutrition)
+        XCTAssertTrue(SheetsDestinationState.keepsBloodPressure)
+        XCTAssertTrue(SheetsDestinationState.keepsRunningDynamics)
         SheetsDestinationState.clear()
         XCTAssertFalse(SheetsDestinationState.keepsNutrition)
+        XCTAssertFalse(SheetsDestinationState.keepsBloodPressure)
+        XCTAssertFalse(SheetsDestinationState.keepsRunningDynamics)
+    }
+
+    func testBloodPressureCountLinesSingularAndPlural() {
+        let one = SheetsCountLines.lines([SheetsCountLines.days: 1, SheetsCountLines.bloodPressure: 1])
+        XCTAssertEqual(one, ["1 day written", "1 blood pressure reading added"])
+        let many = SheetsCountLines.lines([SheetsCountLines.days: 2, SheetsCountLines.bloodPressure: 4])
+        XCTAssertEqual(many, ["2 days written", "4 blood pressure readings added"])
+    }
+
+    func testHistoryFoundNoticesDoNotWipeOutcomeAndClearProperly() throws {
+        defer { HistoryFound.clear() }
+        HistoryFound.clear()
+        HistoryFound.recordOutcome("First sync wrote 10 days.")
+        HistoryFound.recordNotices(["Running dynamics skipped."])
+        var loaded = try XCTUnwrap(HistoryFound.load())
+        XCTAssertEqual(loaded.outcome, "First sync wrote 10 days.")
+        XCTAssertEqual(loaded.notices, ["Running dynamics skipped."])
+        HistoryFound.recordNotices([])
+        loaded = try XCTUnwrap(HistoryFound.load())
+        XCTAssertEqual(loaded.outcome, "First sync wrote 10 days.")
+        XCTAssertNil(loaded.notices)
+        HistoryFound.recordNotices(["Blood pressure skipped."])
+        SheetsDestinationState.clear()
+        loaded = try XCTUnwrap(HistoryFound.load())
+        XCTAssertEqual(loaded.outcome, "First sync wrote 10 days.")
+        XCTAssertNil(loaded.notices)
+        HistoryFound.recordNotices(["Blood pressure skipped."])
+        SheetsDestinationState.clearForNewSheet()
+        loaded = try XCTUnwrap(HistoryFound.load())
+        XCTAssertEqual(loaded.outcome, "First sync wrote 10 days.")
+        XCTAssertNil(loaded.notices)
     }
 }

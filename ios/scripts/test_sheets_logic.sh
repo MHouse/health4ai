@@ -83,8 +83,10 @@ mutate "rebuild never marks version"   'progress.historyVersion = HistoryVersion
 mutate "no up-front grid growth"       'needed: existing.count + 1 + days, headroom: Self.gridHeadroom)' 'needed: 1, headroom: 0)' sync
 mutate "rebuild drops stale tail"      'if !stale.isEmpty {' 'if false {' sync
 mutate "rebuild skips about rewrite"   'if !rebuildExtras.isEmpty {
-' 'if false {
-' sync
+            _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about)
+            try await api.writeRanges(spreadsheetId: id, rebuildExtras)' 'if false {
+            _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about)
+            try await api.writeRanges(spreadsheetId: id, rebuildExtras)' sync
 mutate "workouts not merged"           'added = try await addWorkouts(id: id, from: start, today: today, progress: &progress, persist: persist)' '' sync
 mutate "raw workout names left"        'try await tidyWorkoutNames(id: id)   // only here' '// only here' sync
 mutate "failed rebuild not backed off" 'progress.rebuildNotBefore = now.addingTimeInterval(RebuildBackoff.interval)
@@ -208,16 +210,79 @@ mutate "rebuild assumes an About tab"  '_ = try await api.ensureTab(spreadsheetI
 mutate "sleep assumes an About tab"    'if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }' '' sleep
 mutate "daily overlap under a week"     'static let overlapDays = 7' 'static let overlapDays = 6' sync
 mutate "workout metrics on by default" 'var saveWorkoutMetrics = false' 'var saveWorkoutMetrics = true' sync
-mutate "workout metrics not deduped"   'let fresh = rows.filter { !known.contains($0[ids.index]) }' 'let fresh = rows.filter { _ in true || known.isEmpty }' sync
-mutate "metrics header not written"    'try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)' 'try await api.writeRanges(spreadsheetId: id, rebuildExtras)' sync
+mutate "workout metrics not deduped"   'let fresh = rows.filter { !known.contains($0[ids.index]) }
+        let toAppend =' 'let fresh = rows.filter { _ in true || known.isEmpty }
+        let toAppend =' sync
+mutate "metrics header not upgraded"   'if (progress.workoutMetricsHeader ?? 0) < WorkoutMetricsLayout.headerVersion {' 'if false {' sync
+mutate "metrics upgrade overwrites notes" 'if allEmpty {
+                    let coreRow1 =' 'if true {
+                    let coreRow1 =' sync
+mutate "metrics header not written"    'if created {
+            if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+            let header = [(range: SheetTabs.range(tab, "A1:L1"), rows: [WorkoutMetricsLayout.header])]
+            try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)' 'if created {
+            if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+            let header = [(range: SheetTabs.range(tab, "A1:L1"), rows: [WorkoutMetricsLayout.header])]
+            try await api.writeRanges(spreadsheetId: id, rebuildExtras)' sync
 mutate "deleted metrics tab not refilled" 'progress.workoutMetricsThrough = nil
+            progress.workoutMetricsHeader = nil
+            progress.workoutMetricsBlocked = false
             persist(progress)' 'persist(progress)' sync
 mutate "metrics refill not saved first" 'progress.workoutMetricsThrough = nil
-            persist(progress)' 'progress.workoutMetricsThrough = nil' sync
+            progress.workoutMetricsHeader = nil
+            progress.workoutMetricsBlocked = false
+            persist(progress)' 'progress.workoutMetricsThrough = nil
+            progress.workoutMetricsHeader = nil
+            progress.workoutMetricsBlocked = false' sync
 mutate "empty metrics read marked done" 'let rows = try await source.workoutMetricRows(from: start, to: tomorrow)' 'let rows = try await source.workoutMetricRows(from: start, to: tomorrow)
         progress.workoutMetricsThrough = DayKey.string(for: today, calendar: calendar); persist(progress)' sync
-mutate "metrics overlap only two days" 'start = min(calendar.date(byAdding: .day, value: -Self.overlapDays, to: through)!, today)' 'start = min(calendar.date(byAdding: .day, value: -2, to: through)!, today)' sync
+mutate "metrics overlap only two days" 'if let through = progress.workoutMetricsThrough.flatMap({ Self.date(fromKey: $0, calendar: calendar) }) {
+            start = min(calendar.date(byAdding: .day, value: -Self.overlapDays, to: through)!, today)' 'if let through = progress.workoutMetricsThrough.flatMap({ Self.date(fromKey: $0, calendar: calendar) }) {
+            start = min(calendar.date(byAdding: .day, value: -2, to: through)!, today)' sync
 mutate "cadence without steps is 0"    'guard let steps, steps > 0, duration > 0 else { return nil }' 'guard let steps, steps > 0, duration > 0 else { return 0 }'
-mutate "metrics sent as text"          'SheetTabs.workoutMetrics: [5, 6, 7],' 'SheetTabs.workoutMetrics: [],'
+mutate "metrics sent as text"          'SheetTabs.workoutMetrics: [5, 6, 7, 8, 9, 10, 11],' 'SheetTabs.workoutMetrics: [],'
+mutate "metrics blocked skips reread"  'if created {
+            if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+            let header = [(range: SheetTabs.range(tab, "A1:L1"), rows: [WorkoutMetricsLayout.header])]
+            try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)
+            progress.workoutMetricsHeader = WorkoutMetricsLayout.headerVersion
+            persist(progress)
+        } else if progress.workoutMetricsBlocked {' 'if created {
+            if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+            let header = [(range: SheetTabs.range(tab, "A1:L1"), rows: [WorkoutMetricsLayout.header])]
+            try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)
+            progress.workoutMetricsHeader = WorkoutMetricsLayout.headerVersion
+            persist(progress)
+        } else if false {' sync
+mutate "blood pressure on by default"  'var saveBloodPressure = false' 'var saveBloodPressure = true' sync
+mutate "blood pressure not deduped"    'let fresh = rows.filter { !known.contains($0[ids.index]) }
+        try await appendInPieces(id: id, range: SheetTabs.range(tab, "A:F"),' 'let fresh = rows.filter { _ in true || known.isEmpty }
+        try await appendInPieces(id: id, range: SheetTabs.range(tab, "A:F"),' sync
+mutate "blood pressure header skipped" 'if colCount < letters.count {
+                        try await api.ensureColumns(spreadsheetId: id, tab: tab, needed: letters.count)
+                    }
+                    if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+                    let header = [(range: SheetTabs.range(tab, "A1:F1"), rows: [BloodPressureLayout.header])]
+                    try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)' 'if colCount < letters.count {
+                        try await api.ensureColumns(spreadsheetId: id, tab: tab, needed: letters.count)
+                    }
+                    if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+                    let header = [(range: SheetTabs.range(tab, "A1:F1"), rows: [BloodPressureLayout.header])]
+                    try await api.writeRanges(spreadsheetId: id, rebuildExtras)' sync
+mutate "bp foreign tab overwritten"    'if row1 != BloodPressureLayout.header && !matchesOwnIDs {' 'if false && row1 != BloodPressureLayout.header && !matchesOwnIDs {' sync
+mutate "bp checks only header row"     'let allEmpty = cols.allSatisfy { col in col.allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
+                if allEmpty {
+                    if colCount < letters.count {' 'let allEmpty = cols.allSatisfy { col in (col.first ?? "").trimmingCharacters(in: .whitespaces).isEmpty }
+                if allEmpty {
+                    if colCount < letters.count {' sync
+mutate "bp ignores relabelled uuids"   'if row1 != BloodPressureLayout.header && !matchesOwnIDs {' 'if row1 != BloodPressureLayout.header {' sync
+mutate "bp ignores narrow non-empty"   '} else if colCount < letters.count {' '} else if false {' sync
+mutate "metrics expand swallows all"   'catch SheetsError.http(let status, _) where status == 400 {' 'catch {' sync
+mutate "bp partial reading kept"       'guard let systolic, systolic.isFinite, let diastolic, diastolic.isFinite else { return nil }' 'guard systolic == nil || true else { return nil }'
+mutate "blood pressure refill lost"    'progress.bloodPressureThrough = nil
+            persist(progress)' 'persist(progress)' sync
+mutate "blood pressure sent as text"   'SheetTabs.bloodPressure: [2, 3],' 'SheetTabs.bloodPressure: [],'
+mutate "empty bp read marked done"     'let rows = try await source.bloodPressureRows(from: start, to: tomorrow)' 'let rows = try await source.bloodPressureRows(from: start, to: tomorrow)
+        progress.bloodPressureThrough = DayKey.string(for: today, calendar: calendar); persist(progress)' sync
 echo "survivors: $survivors"
 [ "$survivors" -eq 0 ]

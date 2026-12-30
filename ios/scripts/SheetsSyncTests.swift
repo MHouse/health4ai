@@ -32,12 +32,19 @@ final class FakeSheet: SheetsAPI {
     var sleepHeader: [String] = []
     var metrics: [[String]] = []        // Workout metrics rows from row 2
     var metricsHeader: [String] = []
+    var metricsHeaderWrites = 0
+    var bloodPressure: [[String]] = []  // Blood pressure rows from row 2
+    var bloodPressureHeader: [String] = []
+    var bloodPressureColumns = 6
     var tabs: Set<String> = [SheetTabs.daily, SheetTabs.workouts, SheetTabs.about]
     var sleepAppendSizes: [Int] = []
     var workoutAppendSizes: [Int] = []
     var failSleepAppendNumber: Int?     // the Nth append to Sleep stages throws
     var ops: [String] = []
     var failOp: String?                 // throws Injected when this op is reached
+    var ensureColumnsError: Error?
+    var ensureColumnsCalls = 0
+    var metricsColumnsRead = 0
     var writes = 0
     var maxRowsPerWrite = 0
     var failWriteNumber: Int?           // the Nth writeRanges call throws
@@ -76,9 +83,17 @@ final class FakeSheet: SheetsAPI {
             return sleep.dropFirst(p.first - 2).map { $0.count > 6 ? $0[6] : "" }
         }
         if p.tab == SheetTabs.workoutMetrics {
+            if ["I", "J", "K", "L"].contains(p.col) { metricsColumnsRead += 1 }
             try hit("readMetricIds")
             let c = Int(p.col.asciiValue! - 65)
-            return metrics.dropFirst(p.first - 2).map { $0.count > c ? $0[c] : "" }
+            let rows = p.first == 1 ? ([metricsHeader] + metrics) : metrics
+            return rows.dropFirst(max(0, p.first - 2)).map { $0.count > c ? $0[c] : "" }
+        }
+        if p.tab == SheetTabs.bloodPressure {
+            try hit("readBloodPressureIds")
+            let c = Int(p.col.asciiValue! - 65)
+            let rows = p.first == 1 ? ([bloodPressureHeader] + bloodPressure) : bloodPressure
+            return rows.dropFirst(max(0, p.first - 2)).map { $0.count > c ? $0[c] : "" }
         }
         if p.tab == SheetTabs.daily {
             try hit("readDailyColumn")
@@ -109,7 +124,14 @@ final class FakeSheet: SheetsAPI {
             case SheetTabs.workouts where p.first == 1: workoutsHeader = r.rows[0]
             case SheetTabs.workouts: place(&workouts, r.rows, at: p.first - 2, col: p.col)
             case SheetTabs.sleepStages: if p.first == 1 { sleepHeader = r.rows[0] } else { place(&sleep, r.rows, at: p.first - 2) }
-            case SheetTabs.workoutMetrics: if p.first == 1 { metricsHeader = r.rows[0] } else { place(&metrics, r.rows, at: p.first - 2) }
+            case SheetTabs.workoutMetrics:
+                if p.first == 1 {
+                    metricsHeaderWrites += 1
+                    let offset = Int(p.col.asciiValue! - 65)
+                    while metricsHeader.count < offset + r.rows[0].count { metricsHeader.append("") }
+                    metricsHeader.replaceSubrange(offset..<offset + r.rows[0].count, with: r.rows[0])
+                } else { place(&metrics, r.rows, at: p.first - 2) }
+            case SheetTabs.bloodPressure: if p.first == 1 { bloodPressureHeader = r.rows[0] } else { place(&bloodPressure, r.rows, at: p.first - 2) }
             default: about = r.rows
             }
         }
@@ -141,6 +163,9 @@ final class FakeSheet: SheetsAPI {
         } else if parse(range).tab == SheetTabs.workoutMetrics {
             try hit("appendMetrics")
             if serverError != false { metrics += rows }
+        } else if parse(range).tab == SheetTabs.bloodPressure {
+            try hit("appendBloodPressure")
+            if serverError != false { bloodPressure += rows }
         } else {
             try hit("append"); workoutAppendSizes.append(rows.count)
             if serverError != false { workouts += rows }
@@ -169,6 +194,17 @@ final class FakeSheet: SheetsAPI {
         if add > 0 { growRequests += 1 }
         grid[tab]! += add
         return grid[tab]!
+    }
+    func columnCount(spreadsheetId: String, tab: String) async throws -> Int {
+        if tab == SheetTabs.bloodPressure { return bloodPressureColumns }
+        return 26
+    }
+    func ensureColumns(spreadsheetId: String, tab: String, needed: Int) async throws {
+        ensureColumnsCalls += 1
+        if let err = ensureColumnsError { throw err }
+        if tab == SheetTabs.bloodPressure, bloodPressureColumns < needed {
+            bloodPressureColumns = needed
+        }
     }
 }
 
@@ -230,7 +266,14 @@ struct FakeSource: SheetsHistorySource {
         }
     }
     func workoutMetricRows(from: Date, to: Date) async throws -> [[String]] {
-        try await workoutRows(from: from, to: to).map { Array($0[0...2]) + [$0[6], $0[7], "170", "150", "180"] }
+        try await workoutRows(from: from, to: to).map { Array($0[0...2]) + [$0[6], $0[7], "170", "150", "180", "245", "1.12", "238", "8.4"] }
+    }
+    var bloodPressureReadings: [(date: Date, time: String, systolic: String, diastolic: String, id: String)] = []
+    func bloodPressureRows(from: Date, to: Date) async throws -> [[String]] {
+        bloodPressureReadings.filter { $0.date >= from && $0.date < to }.map {
+            let key = DayKey.string(for: $0.date, calendar: calendar)
+            return [key, $0.time, $0.systolic, $0.diastolic, "Omron", $0.id]
+        }
     }
 }
 
@@ -625,6 +668,7 @@ func runSaveChoiceTests(_ check: (Bool, String) -> Void, calendar cal: Calendar,
     check(late.sleep.count == 33, "sleep_stages_switched_on_mid_pass_filled")
 
     await runWorkoutMetricsTests(check, calendar: cal, at: at)
+    await runBloodPressureTests(check, calendar: cal, at: at)
 
     // Workouts switched off: none added. Switched back on: the ones from while it was off too.
     let w = FakeSheet()
@@ -763,4 +807,258 @@ func runWorkoutMetricsTests(_ check: (Bool, String) -> Void, calendar cal: Calen
         check(a.error == nil && dates(shaky) == kept && shaky.appendCalls == (applied ? 1 : 2),
               "workout_metrics_append_5xx_applied_\(applied)_written_once")
     }
+
+    // Build 95 upgrade: existing 8-column header (A:H) with rows and workoutMetricsThrough set.
+    let oldHeader = Array(WorkoutMetricsLayout.header.prefix(8))
+    let oldRow = ["2026-09-29", "07:00", "Running", "Watch", "00000000-0000-0000-0000-000020260929", "170", "150", "180"]
+    let upgraded = FakeSheet()
+    upgraded.tabs.insert(SheetTabs.workoutMetrics)
+    upgraded.metricsHeader = oldHeader
+    upgraded.metrics = [oldRow]
+    var upProgress = current; upProgress.workoutMetricsThrough = "2026-09-30"
+    let up1 = await drive(upgraded, source(["2026-09-29", "2026-09-30"]), progress: upProgress)
+    check(up1.error == nil && upgraded.metricsHeader == WorkoutMetricsLayout.header
+          && upgraded.about == [["Column", "Meaning"]] && upgraded.metrics.first == oldRow
+          && upgraded.metrics.count == 2 && upgraded.metricsHeaderWrites == 1,
+          "workout_metrics_upgrades_8col_header_and_about_once")
+    // Subsequent pass does not rewrite the header again.
+    let up2 = await drive(upgraded, source(["2026-09-29", "2026-09-30"]), progress: up1.saved)
+    check(up2.error == nil && upgraded.metricsHeaderWrites == 1,
+          "workout_metrics_upgrade_does_not_rewrite_header")
+
+    // Interrupted upgrade write leaves header version unset and appends no rows so the next pass retries.
+    let cutShort = FakeSheet()
+    cutShort.tabs.insert(SheetTabs.workoutMetrics)
+    cutShort.metricsHeader = oldHeader
+    cutShort.metrics = [oldRow]
+    cutShort.failWriteNumber = 2   // write 1 is Daily update
+    let cs1 = await drive(cutShort, source(["2026-09-29", "2026-09-30"]), progress: upProgress)
+    check(cs1.error != nil && cs1.saved.workoutMetricsHeader == nil && cutShort.metricsHeader == oldHeader
+          && cutShort.metrics.count == 1,
+          "workout_metrics_upgrade_failure_keeps_version_unset")
+    cutShort.failWriteNumber = nil
+    let cs2 = await drive(cutShort, source(["2026-09-29", "2026-09-30"]), progress: cs1.saved)
+    check(cs2.error == nil && cutShort.metricsHeader == WorkoutMetricsLayout.header
+          && cs2.saved.workoutMetricsHeader == WorkoutMetricsLayout.headerVersion,
+          "workout_metrics_upgrade_retries_after_failure")
+
+    // Occupied I1:L1 or I2:L user notes are never overwritten; new rows go to A:H only.
+    let withNotes = FakeSheet()
+    withNotes.tabs.insert(SheetTabs.workoutMetrics)
+    withNotes.metricsHeader = oldHeader + ["My note"]
+    withNotes.metrics = [oldRow + ["keep me"]]
+    let wn = await drive(withNotes, source(["2026-09-29", "2026-09-30"]), progress: upProgress)
+    check(wn.error == nil && withNotes.metricsHeader == oldHeader + ["My note"]
+          && withNotes.metrics.first == oldRow + ["keep me"]
+          && withNotes.metrics.count == 2 && withNotes.metrics[1].count == 8,
+          "workout_metrics_upgrade_spares_user_notes_in_header")
+
+    let withRowNotes = FakeSheet()
+    withRowNotes.tabs.insert(SheetTabs.workoutMetrics)
+    withRowNotes.metricsHeader = oldHeader
+    withRowNotes.metrics = [oldRow + ["", "", "", "below"]]
+    let wr = await drive(withRowNotes, source(["2026-09-29", "2026-09-30"]), progress: upProgress)
+    check(wr.error == nil && withRowNotes.metricsHeader == oldHeader
+          && withRowNotes.metrics.first == oldRow + ["", "", "", "below"]
+          && withRowNotes.metrics.count == 2 && withRowNotes.metrics[1].count == 8,
+          "workout_metrics_upgrade_spares_user_notes_below")
+
+    // Item (1): existing 8-column tab with workoutMetricsThrough == nil must NOT overwrite I1:L1.
+    let existingNilThrough = FakeSheet()
+    existingNilThrough.tabs.insert(SheetTabs.workoutMetrics)
+    existingNilThrough.metricsHeader = oldHeader + ["Keep this header"]
+    existingNilThrough.metrics = [oldRow + ["keep"]]
+    let nt = await drive(existingNilThrough, source(["2026-09-29", "2026-09-30"]), progress: current) {
+        $0.saveWorkoutMetrics = true; $0.saveRunningDynamics = true
+    }
+    check(nt.error == nil && existingNilThrough.metricsHeader == oldHeader + ["Keep this header"]
+          && existingNilThrough.metrics.first == oldRow + ["keep"]
+          && nt.saved.workoutMetricsBlocked
+          && (nt.result?.notices.contains { $0.contains("I to L") } ?? false),
+          "workout_metrics_nil_through_spares_existing_i_to_l")
+
+    // Item (2) & (B): repeat pass with blocked marker skips re-reading I:L, shows notice when on, hides when off.
+    let readsBefore = existingNilThrough.metricsColumnsRead
+    let nt2 = await drive(existingNilThrough, source(["2026-09-29", "2026-09-30"]), progress: nt.saved) {
+        $0.saveWorkoutMetrics = true; $0.saveRunningDynamics = true
+    }
+    check(nt2.error == nil && existingNilThrough.metricsColumnsRead == readsBefore
+          && (nt2.result?.notices.contains { $0.contains("I to L") } ?? false),
+          "workout_metrics_blocked_marker_skips_reread")
+    let ntOff = await drive(existingNilThrough, source(["2026-09-29", "2026-09-30"]), progress: nt.saved) {
+        $0.saveWorkoutMetrics = true; $0.saveRunningDynamics = false
+    }
+    check(ntOff.error == nil && (ntOff.result?.notices.isEmpty ?? false),
+          "workout_metrics_blocked_notice_hidden_when_dynamics_off")
+
+    // Item (10) & (A): HTTP 400 on ensureColumns falls back to A:H with notice; other errors and cancellation rethrow.
+    let noCols = FakeSheet()
+    noCols.tabs.insert(SheetTabs.workoutMetrics)
+    noCols.metricsHeader = oldHeader
+    noCols.metrics = [oldRow]
+    noCols.ensureColumnsError = SheetsError.http(status: 400, detail: "bad request")
+    let nc = await drive(noCols, source(["2026-09-29", "2026-09-30"]), progress: upProgress) {
+        $0.saveWorkoutMetrics = true; $0.saveRunningDynamics = true
+    }
+    check(nc.error == nil && noCols.ensureColumnsCalls == 1
+          && noCols.metricsHeader == oldHeader
+          && noCols.metrics.count == 2 && noCols.metrics[1].count == 8
+          && !(nc.result?.notices.isEmpty ?? true),
+          "workout_metrics_column_expand_400_falls_back_to_a_to_h")
+
+    for (label, err) in [("network", Injected() as Error), ("cancel", CancellationError() as Error)] {
+        let transient = FakeSheet()
+        transient.tabs.insert(SheetTabs.workoutMetrics)
+        transient.metricsHeader = oldHeader
+        transient.metrics = [oldRow]
+        transient.ensureColumnsError = err
+        let tr = await drive(transient, source(["2026-09-29", "2026-09-30"]), progress: upProgress) {
+            $0.saveWorkoutMetrics = true; $0.saveRunningDynamics = true
+        }
+        check(tr.error != nil && transient.metrics.count == 1 && tr.saved.workoutMetricsHeader == nil,
+              "workout_metrics_column_expand_\(label)_rethrows")
+    }
+}
+
+func runBloodPressureTests(_ check: (Bool, String) -> Void, calendar cal: Calendar, at: (String) -> Date) async {
+    let now = at("2026-09-30T12:00:00-04:00")
+    func day(_ k: String) -> Date { cal.startOfDay(for: at("\(k)T12:00:00-04:00")) }
+    let current = SheetsProgress(lastWrittenDay: "2026-09-30", historyVersion: HistoryVersion.current)
+    func source(_ readings: [(String, String, String, String, String)]) -> FakeSource {
+        var s = FakeSource(earliest: day("2026-09-01"), calendar: cal, workoutDays: [])
+        s.bloodPressureReadings = readings.map { (day($0.0), $0.1, $0.2, $0.3, $0.4) }
+        return s
+    }
+    func drive(_ sheet: FakeSheet, _ src: FakeSource, progress: SheetsProgress = current, at passNow: Date? = nil,
+               _ configure: (inout SheetsSyncCore) -> Void = { $0.saveBloodPressure = true })
+        async -> (saved: SheetsProgress, error: Error?, result: SheetsPassResult?) {
+        var p = progress, saved = progress
+        var core = SheetsSyncCore(api: sheet, source: src, calendar: cal)
+        core.rebuildExtras = [("About!A1:B1", [["Column", "Meaning"]])]
+        configure(&core)
+        do {
+            let r = try await core.run(spreadsheetId: "s", progress: &p, allowRebuild: true, now: passNow ?? now) { saved = $0 }
+            return (saved, nil, r)
+        } catch { return (saved, error, nil) }
+    }
+    func ids(_ s: FakeSheet) -> [String] { s.bloodPressure.map { $0[5] } }
+
+    let history = source([
+        ("2016-09-29", "08:00", "120", "80", "bp-old"),
+        ("2026-09-29", "07:30", "118", "76", "bp-1"),
+        ("2026-09-29", "20:15", "122", "79", "bp-2"),
+        ("2026-09-30", "08:05", "119", "78", "bp-3")
+    ])
+    let kept = ["bp-1", "bp-2", "bp-3"]
+
+    // Off by default: no tab, no request.
+    let off = FakeSheet()
+    let b0 = await drive(off, history) { _ in }
+    check(b0.error == nil && !off.tabs.contains(SheetTabs.bloodPressure) && off.bloodPressureHeader.isEmpty
+          && !off.ops.contains("readBloodPressureIds") && !off.ops.contains("appendBloodPressure"), "blood_pressure_off_by_default")
+
+    // On: tab created with header and About text; multiple readings on the same day all kept; Daily untouched.
+    let on = FakeSheet()
+    let b1 = await drive(on, history)
+    check(b1.error == nil && on.tabs.contains(SheetTabs.bloodPressure) && on.bloodPressureHeader == BloodPressureLayout.header
+          && on.about == [["Column", "Meaning"]], "blood_pressure_tab_added_with_header_and_about")
+    check(ids(on) == kept && b1.result?.bloodPressureAdded == 3 && b1.saved.bloodPressureThrough == "2026-09-30",
+          "blood_pressure_keeps_multiple_readings_per_day")
+    check(on.daily == off.daily, "blood_pressure_leaves_daily_unchanged")
+
+    // Repeat pass adds nothing.
+    let same = await drive(on, history, progress: b1.saved)
+    check(same.error == nil && ids(on) == kept && same.result?.bloodPressureAdded == 0, "blood_pressure_repeat_pass_adds_none")
+
+    // Late reading within 7-day overlap + new reading next day are both added once.
+    let b2 = await drive(on, source([
+        ("2026-09-25", "09:00", "125", "82", "bp-late"),
+        ("2026-09-29", "07:30", "118", "76", "bp-1"),
+        ("2026-09-29", "20:15", "122", "79", "bp-2"),
+        ("2026-09-30", "08:05", "119", "78", "bp-3"),
+        ("2026-10-01", "08:00", "117", "75", "bp-4")
+    ]), progress: b1.saved, at: at("2026-10-01T12:00:00-04:00"))
+    check(b2.error == nil && ids(on) == kept + ["bp-late", "bp-4"] && b2.result?.bloodPressureAdded == 2
+          && b2.saved.bloodPressureThrough == "2026-10-01", "blood_pressure_incremental_adds_late_and_new_once")
+
+    // Deleted tab is recreated and refilled from the beginning.
+    on.tabs.remove(SheetTabs.bloodPressure); on.bloodPressure = []; on.bloodPressureHeader = []
+    let b3 = await drive(on, history, progress: b1.saved)
+    check(b3.error == nil && on.bloodPressureHeader == BloodPressureLayout.header && ids(on) == kept, "blood_pressure_deleted_tab_refilled")
+
+    // Empty read (e.g. denied Health access) does not mark progress done.
+    let none = FakeSheet()
+    let n1 = await drive(none, source([]))
+    check(n1.error == nil && none.bloodPressure.isEmpty && n1.saved.bloodPressureThrough == nil, "blood_pressure_none_not_marked_done")
+    let n2 = await drive(none, history, progress: n1.saved)
+    check(n2.error == nil && ids(none) == kept, "blood_pressure_filled_once_readable")
+
+    // Item (4): existing user tab named "Blood pressure" with foreign header is not overwritten.
+    let foreign = FakeSheet()
+    foreign.tabs.insert(SheetTabs.bloodPressure)
+    foreign.bloodPressureHeader = ["Reading Date", "Notes"]
+    foreign.bloodPressure = [["2026-01-01", "mine"]]
+    let fb = await drive(foreign, history)
+    check(fb.error == nil && foreign.bloodPressureHeader == ["Reading Date", "Notes"]
+          && foreign.bloodPressure == [["2026-01-01", "mine"]]
+          && fb.saved.bloodPressureThrough == nil
+          && fb.result?.bloodPressureAdded == 0
+          && (fb.result?.notices.contains { $0.contains("Blood pressure") } ?? false),
+          "blood_pressure_spares_foreign_tab")
+
+    // Item (C): empty A1:F1 with cells below in A:F is also treated as the person's tab;
+    // a fully empty existing tab still gets its header.
+    let cellsBelow = FakeSheet()
+    cellsBelow.tabs.insert(SheetTabs.bloodPressure)
+    cellsBelow.bloodPressureHeader = []
+    cellsBelow.bloodPressure = [["2026-01-01", "note below"]]
+    let cb = await drive(cellsBelow, history)
+    check(cb.error == nil && cellsBelow.bloodPressureHeader.isEmpty
+          && cellsBelow.bloodPressure == [["2026-01-01", "note below"]]
+          && cb.saved.bloodPressureThrough == nil
+          && (cb.result?.notices.contains { $0.contains("Blood pressure") } ?? false),
+          "blood_pressure_spares_tab_with_cells_below_empty_header")
+
+    let emptyExisting = FakeSheet()
+    emptyExisting.tabs.insert(SheetTabs.bloodPressure)
+    let ee = await drive(emptyExisting, history)
+    check(ee.error == nil && emptyExisting.bloodPressureHeader == BloodPressureLayout.header
+          && ids(emptyExisting) == kept,
+          "blood_pressure_fills_fully_empty_existing_tab")
+
+    // Item (4): relabelled header on our own tab (every non-empty cell in col F below row 1 is a UUID)
+    // is accepted without overwriting the person's headings.
+    let relabelled = FakeSheet()
+    relabelled.tabs.insert(SheetTabs.bloodPressure)
+    let customHeader = ["Day", "Clock", "Top", "Bottom", "Device", "ID"]
+    let existingUUID = "11111111-1111-1111-1111-111111111111"
+    relabelled.bloodPressureHeader = customHeader
+    relabelled.bloodPressure = [["2026-09-28", "08:00", "121", "81", "Omron", existingUUID]]
+    let rl = await drive(relabelled, history)
+    check(rl.error == nil && relabelled.bloodPressureHeader == customHeader
+          && relabelled.bloodPressure.count == 4
+          && (rl.result?.notices.isEmpty ?? false),
+          "blood_pressure_relabelled_uuid_tab_accepted_without_header_rewrite")
+
+    // Item (5): narrow non-empty tab (< 6 columns) is treated as foreign with notice;
+    // narrow empty tab is widened and used.
+    let narrowFull = FakeSheet()
+    narrowFull.tabs.insert(SheetTabs.bloodPressure)
+    narrowFull.bloodPressureColumns = 3
+    narrowFull.bloodPressureHeader = ["Day", "Note", "Extra"]
+    narrowFull.bloodPressure = [["2026-01-01", "mine", "x"]]
+    let nf = await drive(narrowFull, history)
+    check(nf.error == nil && narrowFull.bloodPressureHeader == ["Day", "Note", "Extra"]
+          && nf.saved.bloodPressureThrough == nil
+          && (nf.result?.notices.contains { $0.contains("Blood pressure") } ?? false),
+          "blood_pressure_narrow_non_empty_tab_spared")
+
+    let narrowEmpty = FakeSheet()
+    narrowEmpty.tabs.insert(SheetTabs.bloodPressure)
+    narrowEmpty.bloodPressureColumns = 3
+    let ne = await drive(narrowEmpty, history)
+    check(ne.error == nil && narrowEmpty.bloodPressureColumns >= 6
+          && narrowEmpty.bloodPressureHeader == BloodPressureLayout.header
+          && ids(narrowEmpty) == kept,
+          "blood_pressure_narrow_empty_tab_widened_and_used")
 }

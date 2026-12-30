@@ -49,6 +49,7 @@ enum SheetTabs {
     static let about = "About"
     static let sleepStages = "Sleep stages"
     static let workoutMetrics = "Workout metrics"
+    static let bloodPressure = "Blood pressure"
 
     /// Google treats tab names that differ only in case as the same tab.
     static func same(_ a: String, _ b: String) -> Bool { a.caseInsensitiveCompare(b) == .orderedSame }
@@ -104,6 +105,10 @@ struct SheetsPassResult {
     var workoutsAdded: Int
     var sleepStagesAdded = 0
     var workoutMetricsAdded = 0
+    var bloodPressureAdded = 0
+    /// Plain-language notices for the Sheets card when an optional tab or column range was skipped
+    /// to avoid overwriting a person's own cells.
+    var notices: [String] = []
     /// Column label -> day keys HealthKit could not read this pass. Those cells are written
     /// blank, and the About tab says blank means no data, so this must reach the person.
     var unreadCells: [String: [String]] = [:]
@@ -146,6 +151,7 @@ struct SaveChoiceFlags {
     var sleepStages: Bool
     var workoutsCatchUp: Bool
     var workoutMetrics = false
+    var bloodPressure = false
 }
 
 /// The two fields of the saved sheet state that sequencing reads and advances.
@@ -161,6 +167,13 @@ struct SheetsProgress: Equatable {
     /// Last day workouts were read for the Workout metrics tab; nil before its first fill. Its
     /// own field for the same reason as `sleepStagesThrough`.
     var workoutMetricsThrough: String?
+    /// Version of the Workout metrics tab header written (`WorkoutMetricsLayout.headerVersion`).
+    var workoutMetricsHeader: Int?
+    /// True when columns I to L hold the person's own cells, so normal passes skip re-reading them.
+    var workoutMetricsBlocked = false
+    /// Last day blood pressure readings were read for the Blood pressure tab; nil before its
+    /// first fill.
+    var bloodPressureThrough: String?
     /// Day keys whose Daily row has a cell HealthKit refused to read (RangeSplit). Asked again
     /// on later passes, because the refusal is a stale HealthKit cache that can clear.
     var unreadDays: [String] = []
@@ -182,6 +195,8 @@ protocol SheetsAPI {
     func append(spreadsheetId: String, range: String, rows: [[String]]) async throws
     func clear(spreadsheetId: String, ranges: [String]) async throws
     func ensureRows(spreadsheetId: String, tab: String, needed: Int, headroom: Int) async throws -> Int
+    func columnCount(spreadsheetId: String, tab: String) async throws -> Int
+    func ensureColumns(spreadsheetId: String, tab: String, needed: Int) async throws
     /// Adds the tab (with a frozen header row) if the sheet has none by that name. True when
     /// it was added, so the caller writes the header.
     func ensureTab(spreadsheetId: String, title: String) async throws -> Bool
@@ -194,6 +209,8 @@ protocol SheetsHistorySource {
     func workoutRows(from: Date, to: Date) async throws -> [[String]]
     /// Workout metrics tab rows for the workouts that started in [from, to).
     func workoutMetricRows(from: Date, to: Date) async throws -> [[String]]
+    /// Blood pressure tab rows for readings that started in [from, to).
+    func bloodPressureRows(from: Date, to: Date) async throws -> [[String]]
     /// Start of the oldest sleep record, nil when there is none.
     func oldestSleepRecord() async throws -> Date?
     /// Sleep stages tab rows for the nights `from` through `through` (by `SleepMath.night`),
@@ -231,6 +248,8 @@ struct SheetsSyncCore {
     var saveWorkouts = true
     var saveSleepStages = false
     var saveWorkoutMetrics = false
+    var saveRunningDynamics = false
+    var saveBloodPressure = false
     /// Workouts were just switched back on: merge every workout, not only the recent days,
     /// so the ones recorded while it was off are not left out.
     var workoutsCatchUp = false
@@ -251,7 +270,8 @@ struct SheetsSyncCore {
         // is acted on in this pass, because the switch's own sync is skipped as in-flight.
         let latest = latestChoices?() ?? SaveChoiceFlags(workouts: saveWorkouts, sleepStages: saveSleepStages,
                                                          workoutsCatchUp: workoutsCatchUp,
-                                                         workoutMetrics: saveWorkoutMetrics)
+                                                         workoutMetrics: saveWorkoutMetrics,
+                                                         bloodPressure: saveBloodPressure)
         if latest.workouts && latest.workoutsCatchUp {
             result.workoutsAdded += try await addWorkouts(id: id, from: Self.historyFloor(today, calendar: calendar), today: today,
                                                          progress: &progress, persist: persist)
@@ -259,7 +279,12 @@ struct SheetsSyncCore {
             result.workoutsCaughtUp = true
         }
         if latest.workoutMetrics {
-            result.workoutMetricsAdded = try await syncWorkoutMetrics(id: id, progress: &progress, today: today, persist: persist)
+            result.workoutMetricsAdded = try await syncWorkoutMetrics(id: id, progress: &progress, today: today,
+                                                                      notices: &result.notices, persist: persist)
+        }
+        if latest.bloodPressure {
+            result.bloodPressureAdded = try await syncBloodPressure(id: id, progress: &progress, today: today,
+                                                                    notices: &result.notices, persist: persist)
         }
         if latest.sleepStages {
             result.sleepStagesAdded = try await syncSleepStages(id: id, progress: &progress, today: today, persist: persist)
@@ -606,27 +631,91 @@ struct SheetsSyncCore {
         return fresh.count
     }
 
+    private static let workoutMetricsColumnsBlockedNotice =
+        "Running dynamics aren't being saved. Columns I to L in your Workout metrics tab already have something in them. Move it to another tab, then turn Running dynamics off and on in Connect."
+    private static let workoutMetricsColumnsUnavailableNotice =
+        "Running dynamics couldn't be saved because Google Sheets couldn't add the columns. health4ai will try again at the next sync."
+    private static let bloodPressureForeignTabNotice =
+        "Blood pressure isn't being saved. Your sheet already has a different tab with that name. Rename that tab, then sync again."
+
     /// Appends a Workout metrics row for each workout the tab does not hold yet. Never clears or
     /// overwrites a row, like Workouts. The tab can be switched on long after the sheet was
     /// made, so its first fill reads every workout, not only the recent days.
     private func syncWorkoutMetrics(id: String, progress: inout SheetsProgress, today: Date,
-                                    persist: (SheetsProgress) -> Void) async throws -> Int {
+                                    notices: inout [String], persist: (SheetsProgress) -> Void) async throws -> Int {
         let tab = SheetTabs.workoutMetrics
+        let created = try await api.ensureTab(spreadsheetId: id, title: tab)
         // New tab, or a person deleted it: start it from the beginning. Saved first, so a fill
         // cut short starts over on the next pass.
-        if try await api.ensureTab(spreadsheetId: id, title: tab) {
+        if created {
             progress.workoutMetricsThrough = nil
+            progress.workoutMetricsHeader = nil
+            progress.workoutMetricsBlocked = false
             persist(progress)
+        }
+        var appendRange = SheetTabs.range(tab, "A:L")
+        var truncateToCoreColumns = false
+        if created {
+            if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+            let header = [(range: SheetTabs.range(tab, "A1:L1"), rows: [WorkoutMetricsLayout.header])]
+            try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)
+            progress.workoutMetricsHeader = WorkoutMetricsLayout.headerVersion
+            persist(progress)
+        } else if progress.workoutMetricsBlocked {
+            // Skip re-reading I:L on every sync; clear and re-enable Running dynamics to retry.
+            appendRange = SheetTabs.range(tab, "A:H")
+            truncateToCoreColumns = true
+            if saveRunningDynamics { notices.append(Self.workoutMetricsColumnsBlockedNotice) }
+        } else if (progress.workoutMetricsHeader ?? 0) < WorkoutMetricsLayout.headerVersion {
+            var expanded = true
+            do {
+                try await api.ensureColumns(spreadsheetId: id, tab: tab, needed: WorkoutMetricsLayout.header.count)
+            } catch SheetsError.http(let status, _) where status == 400 {
+                // Only fall back when Google rejects column expansion as a bad request;
+                // cancellation, auth, rate limits, 5xx and network drops must rethrow to retry.
+                expanded = false
+                appendRange = SheetTabs.range(tab, "A:H")
+                truncateToCoreColumns = true
+                if saveRunningDynamics { notices.append(Self.workoutMetricsColumnsUnavailableNotice) }
+            }
+            if expanded {
+                let cols = try await ["I", "J", "K", "L"].asyncMap {
+                    try await api.readColumn(spreadsheetId: id, range: SheetTabs.range(tab, "\($0)1:\($0)"))
+                }
+                let expected = Array(WorkoutMetricsLayout.header[8...])
+                let row1 = cols.map { ($0.first ?? "").trimmingCharacters(in: .whitespaces) }
+                let allEmpty = cols.allSatisfy { col in col.allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
+                if allEmpty {
+                    let coreRow1 = try await ["A", "B", "C", "D", "E", "F", "G", "H"].asyncMap {
+                        try await api.readColumn(spreadsheetId: id, range: SheetTabs.range(tab, "\($0)1:\($0)"))
+                    }.map { ($0.first ?? "").trimmingCharacters(in: .whitespaces) }
+                    if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+                    let headerRange = coreRow1.allSatisfy(\.isEmpty)
+                        ? (range: SheetTabs.range(tab, "A1:L1"), rows: [WorkoutMetricsLayout.header])
+                        : (range: SheetTabs.range(tab, "I1:L1"), rows: [expected])
+                    try await api.writeRanges(spreadsheetId: id, [headerRange] + rebuildExtras)
+                    progress.workoutMetricsHeader = WorkoutMetricsLayout.headerVersion
+                    persist(progress)
+                } else if row1 == expected {
+                    if !rebuildExtras.isEmpty {
+                        _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about)
+                        try await api.writeRanges(spreadsheetId: id, rebuildExtras)
+                    }
+                    progress.workoutMetricsHeader = WorkoutMetricsLayout.headerVersion
+                    persist(progress)
+                } else {
+                    progress.workoutMetricsBlocked = true
+                    persist(progress)
+                    appendRange = SheetTabs.range(tab, "A:H")
+                    truncateToCoreColumns = true
+                    if saveRunningDynamics { notices.append(Self.workoutMetricsColumnsBlockedNotice) }
+                }
+            }
         }
         let start: Date
         if let through = progress.workoutMetricsThrough.flatMap({ Self.date(fromKey: $0, calendar: calendar) }) {
             start = min(calendar.date(byAdding: .day, value: -Self.overlapDays, to: through)!, today)
         } else {
-            // On every fill from the beginning, not only when the tab is added: a pass cut off
-            // between the two would otherwise leave the tab without a header.
-            if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
-            let header = [(range: SheetTabs.range(tab, "A1:H1"), rows: [WorkoutMetricsLayout.header])]
-            try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)   // the About text that describes the new tab
             start = Self.historyFloor(today, calendar: calendar)
         }
         let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
@@ -637,8 +726,75 @@ struct SheetsSyncCore {
         let ids = (range: SheetTabs.range(tab, "\(idColumn)2:\(idColumn)"), index: WorkoutMetricsLayout.idIndex)
         let known = Set(try await api.readColumn(spreadsheetId: id, range: ids.range))
         let fresh = rows.filter { !known.contains($0[ids.index]) }
-        try await appendInPieces(id: id, range: SheetTabs.range(tab, "A:H"), rows: fresh, ids: ids)
+        let toAppend = truncateToCoreColumns ? fresh.map { Array($0.prefix(8)) } : fresh
+        try await appendInPieces(id: id, range: appendRange, rows: toAppend, ids: ids)
         progress.workoutMetricsThrough = DayKey.string(for: today, calendar: calendar)
+        persist(progress)
+        return fresh.count
+    }
+
+    /// Appends a Blood pressure row for each reading the tab does not hold yet. Never clears or
+    /// overwrites a row, like Workouts and Workout metrics.
+    private func syncBloodPressure(id: String, progress: inout SheetsProgress, today: Date,
+                                   notices: inout [String], persist: (SheetsProgress) -> Void) async throws -> Int {
+        let tab = SheetTabs.bloodPressure
+        let created = try await api.ensureTab(spreadsheetId: id, title: tab)
+        if created {
+            progress.bloodPressureThrough = nil
+            persist(progress)
+        }
+        let start: Date
+        if let through = progress.bloodPressureThrough.flatMap({ Self.date(fromKey: $0, calendar: calendar) }) {
+            start = min(calendar.date(byAdding: .day, value: -Self.overlapDays, to: through)!, today)
+        } else {
+            if !created {
+                let colCount = try await api.columnCount(spreadsheetId: id, tab: tab)
+                let letters = ["A", "B", "C", "D", "E", "F"]
+                let toRead = Array(letters.prefix(min(colCount, letters.count)))
+                let cols = try await toRead.asyncMap {
+                    try await api.readColumn(spreadsheetId: id, range: SheetTabs.range(tab, "\($0)1:\($0)"))
+                }
+                let allEmpty = cols.allSatisfy { col in col.allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } }
+                if allEmpty {
+                    if colCount < letters.count {
+                        try await api.ensureColumns(spreadsheetId: id, tab: tab, needed: letters.count)
+                    }
+                    if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+                    let header = [(range: SheetTabs.range(tab, "A1:F1"), rows: [BloodPressureLayout.header])]
+                    try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)
+                } else if colCount < letters.count {
+                    notices.append(Self.bloodPressureForeignTabNotice)
+                    return 0
+                } else {
+                    let row1 = cols.map { ($0.first ?? "").trimmingCharacters(in: .whitespaces) }
+                    let idValues = cols[BloodPressureLayout.idIndex].dropFirst().map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    let matchesOwnIDs = !idValues.isEmpty && idValues.allSatisfy { UUID(uuidString: $0) != nil }
+                    if row1 != BloodPressureLayout.header && !matchesOwnIDs {
+                        notices.append(Self.bloodPressureForeignTabNotice)
+                        return 0
+                    }
+                    if !rebuildExtras.isEmpty {
+                        _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about)
+                        try await api.writeRanges(spreadsheetId: id, rebuildExtras)
+                    }
+                }
+            } else {
+                if !rebuildExtras.isEmpty { _ = try await api.ensureTab(spreadsheetId: id, title: SheetTabs.about) }
+                let header = [(range: SheetTabs.range(tab, "A1:F1"), rows: [BloodPressureLayout.header])]
+                try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)
+            }
+            start = Self.historyFloor(today, calendar: calendar)
+        }
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: today)!
+        let rows = try await source.bloodPressureRows(from: start, to: tomorrow)
+        // Health answers a denied read with nothing, so an empty read marks nothing done.
+        guard !rows.isEmpty else { return 0 }
+        let idColumn = BloodPressureLayout.idColumn
+        let ids = (range: SheetTabs.range(tab, "\(idColumn)2:\(idColumn)"), index: BloodPressureLayout.idIndex)
+        let known = Set(try await api.readColumn(spreadsheetId: id, range: ids.range))
+        let fresh = rows.filter { !known.contains($0[ids.index]) }
+        try await appendInPieces(id: id, range: SheetTabs.range(tab, "A:F"), rows: fresh, ids: ids)
+        progress.bloodPressureThrough = DayKey.string(for: today, calendar: calendar)
         persist(progress)
         return fresh.count
     }
@@ -656,6 +812,15 @@ struct SheetsSyncCore {
         let parts = key.split(separator: "-").compactMap { Int($0) }
         guard parts.count == 3 else { return nil }
         return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+}
+
+private extension Array {
+    func asyncMap<T>(_ transform: (Element) async throws -> T) async rethrows -> [T] {
+        var result: [T] = []
+        result.reserveCapacity(count)
+        for element in self { result.append(try await transform(element)) }
+        return result
     }
 }
 #endif

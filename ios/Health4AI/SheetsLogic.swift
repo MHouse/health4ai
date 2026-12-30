@@ -113,11 +113,33 @@ enum SleepStageLayout {
     }
 }
 
+// MARK: - Blood pressure tab
+
+enum BloodPressureLayout {
+    static let header = ["Date", "Time", "Systolic (mmHg)", "Diastolic (mmHg)", "Source", "Record ID"]
+    /// Column of the record ID, which is how a pass avoids writing a reading twice.
+    static let idColumn = "F"
+    static let idIndex = 5
+
+    /// Formats one blood pressure reading row, returning nil if systolic or diastolic is missing
+    /// or non-finite so a partial sample's Record ID never blocks a later complete reading.
+    static func row(date: String, time: String, systolic: Double?, diastolic: Double?,
+                    source: String, id: String) -> [String]? {
+        guard let systolic, systolic.isFinite, let diastolic, diastolic.isFinite else { return nil }
+        return [date, time, SheetCell.number(systolic, decimals: 0),
+                SheetCell.number(diastolic, decimals: 0), SheetCell.text(source), id]
+    }
+}
+
 // MARK: - Workout metrics tab
 
 enum WorkoutMetricsLayout {
     static let header = ["Date", "Start", "Type", "Source", "Workout ID",
-                         "Avg cadence (steps/min)", "Avg HR (bpm)", "Max HR (bpm)"]
+                         "Avg cadence (steps/min)", "Avg HR (bpm)", "Max HR (bpm)",
+                         "Avg power (W)", "Avg stride (m)", "Avg ground contact (ms)",
+                         "Avg vertical osc (cm)"]
+    /// Bumped when columns are appended so existing Build 95 (8-column) tabs get I1:L1 once.
+    static let headerVersion = 2
     /// Column of the workout ID, which is how a pass avoids writing a workout twice. Ahead of
     /// the metrics so that more of them can be added on the right without moving it.
     static let idColumn = "E"
@@ -571,7 +593,8 @@ enum SheetSchema {
         SheetTabs.daily: Set(1...20),        // Steps through Dietary fiber
         SheetTabs.workouts: [3, 4, 5],       // Duration, Active energy, Distance
         SheetTabs.sleepStages: [4],          // Duration (min)
-        SheetTabs.workoutMetrics: [5, 6, 7], // Avg cadence, Avg HR, Max HR
+        SheetTabs.workoutMetrics: [5, 6, 7, 8, 9, 10, 11], // Avg cadence, HR, and running dynamics
+        SheetTabs.bloodPressure: [2, 3],     // Systolic, Diastolic (mmHg)
     ]
 }
 
