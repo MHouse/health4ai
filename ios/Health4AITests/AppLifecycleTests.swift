@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import HealthKit
 import XCTest
 @testable import Health4AI
 
@@ -240,6 +241,44 @@ final class AppLifecycleTests: XCTestCase {
     }
 }
 
+/// The Blood pressure tab's HealthKit side (its sync order: ios/scripts/test_sheets_logic.sh).
+final class SheetsBloodPressureTests: XCTestCase {
+    private let key = "hkb.sheetsSaveChoices"
+    private let systolic = HKQuantityType(.bloodPressureSystolic), diastolic = HKQuantityType(.bloodPressureDiastolic)
+    private var before: Data?
+    override func setUp() { before = UserDefaults.standard.data(forKey: key); UserDefaults.standard.removeObject(forKey: key) }
+    override func tearDown() {
+        UserDefaults.standard.removeObject(forKey: key)
+        if let before { UserDefaults.standard.set(before, forKey: key) }
+    }
+
+    func testReadOnlyWhenChosenAndNeverMovesTheDailyStart() {
+        // Choices saved before this switch existed leave it off.
+        UserDefaults.standard.set(Data(#"{"workouts":true,"sleepStages":true,"workoutsCatchUp":false}"#.utf8), forKey: key)
+        XCTAssertFalse(SheetsSaveChoices.load().bloodPressure)
+        XCTAssertTrue(DailySummaryBuilder.readTypes.isDisjoint(with: [systolic, diastolic]))
+        var choices = SheetsSaveChoices.load(); choices.bloodPressure = true; choices.save()
+        XCTAssertTrue(DailySummaryBuilder.readTypes.isSuperset(of: [systolic, diastolic]))
+        XCTAssertTrue(DailySummaryBuilder.dailyTypes.isDisjoint(with: [systolic, diastolic]))
+    }
+
+    func testRowHasBothValuesAndTheRecordID() throws {
+        var utc = DayKey.sheetCalendar
+        utc.timeZone = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        let builder = DailySummaryBuilder(store: HKHealthStore(), calendar: utc)
+        let taken = Date(timeIntervalSince1970: 1_700_000_000)   // 2023-11-14 22:13 UTC
+        func sample(_ type: HKQuantityType, _ value: Double) -> HKSample {
+            HKQuantitySample(type: type, quantity: HKQuantity(unit: .millimeterOfMercury(), doubleValue: value), start: taken, end: taken)
+        }
+        let reading = HKCorrelation(type: HKCorrelationType(.bloodPressure), start: taken, end: taken,
+                                    objects: [sample(systolic, 118), sample(diastolic, 76)])
+        let row = try XCTUnwrap(builder.bloodPressureRow(reading))
+        XCTAssertEqual(row.count, BloodPressureLayout.header.count)
+        XCTAssertEqual(Array(row[0...3]), ["2023-11-14", "22:13", "118", "76"])
+        XCTAssertEqual(row[BloodPressureLayout.idIndex], reading.uuid.uuidString)
+    }
+}
+
 /// What the Google Sheets pass saves between runs (the pass itself: ios/scripts/test_sheets_logic.sh).
 final class SheetsSavedStateTests: XCTestCase {
     private let key = "hkb.sheetsDestination"
@@ -270,6 +309,7 @@ final class SheetsSavedStateTests: XCTestCase {
         XCTAssertEqual(loaded.accessLimitDay, "2026-01-01")
         XCTAssertEqual(loaded.sleepStagesThrough, "2026-12-20")
         XCTAssertNil(loaded.workoutMetricsThrough)
+        XCTAssertNil(loaded.bloodPressureThrough)
         XCTAssertEqual(loaded.unreadDays, ["2026-12-19"])
         XCTAssertFalse(loaded.progress.workoutsRefill)
         XCTAssertNil(loaded.gregorianDates)
@@ -279,7 +319,7 @@ final class SheetsSavedStateTests: XCTestCase {
         var saved = state(), progress = state().progress
         progress.lastWrittenDay = "2026-12-22"; progress.workoutsRefill = true
         progress.unreadDays = ["2026-12-20"]; progress.sleepStagesThrough = "2026-12-21"
-        progress.workoutMetricsThrough = "2026-12-22"
+        progress.workoutMetricsThrough = "2026-12-22"; progress.bloodPressureThrough = "2026-12-20"
         saved.record(progress)
         saved.save()
         let loaded = try XCTUnwrap(SheetsDestinationState.load())
@@ -287,6 +327,7 @@ final class SheetsSavedStateTests: XCTestCase {
         XCTAssertEqual(loaded.progress.unreadDays, ["2026-12-20"])
         XCTAssertEqual(loaded.progress.sleepStagesThrough, "2026-12-21")
         XCTAssertEqual(loaded.progress.workoutMetricsThrough, "2026-12-22")
+        XCTAssertEqual(loaded.progress.bloodPressureThrough, "2026-12-20")
         XCTAssertTrue(loaded.progress.workoutsRefill)
         XCTAssertEqual(loaded.gregorianDates, true)
     }

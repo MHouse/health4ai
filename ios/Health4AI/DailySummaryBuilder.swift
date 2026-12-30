@@ -58,6 +58,7 @@ enum SheetLayout {
          ["Blank cell", "No data that day. Blank never means zero."],
          ["Workouts tab", "One row per workout. Workout ID is how health4ai avoids duplicates; please leave it."],
          ["Workout metrics tab", "Added when you choose it in the app. One row per workout. Avg cadence is calculated: the steps recorded with the workout divided by its active minutes, so it can differ from the Fitness app. A blank cell means health4ai found no steps or heart rate for that workout when it wrote the row. Either none were recorded, they had not reached Health yet, or Health access for them was off. Rows are not updated later. To fill the tab again, check Health access, delete this tab, and sync. Workout ID matches the Workouts tab and is how health4ai avoids duplicates; please leave it."],
+         ["Blood pressure tab", "Added when you choose it in the app. One row per reading, in mmHg, with the time it was taken and the app or device that recorded it. If the tab has no rows, either there are no readings in Health or Health access to blood pressure is off. Rows are not updated later. To fill the tab again, delete this tab and sync. Record ID is how health4ai avoids duplicates; please leave it."],
          ["Sleep stages tab", "Added when you choose it in the app. One row per sleep record: each stretch of in bed, awake, core, deep or REM, with its start and end. Night is the date you woke up, the same night as the Daily tab's Sleep column. Records from every device are listed, so a night tracked by a Watch and a ring appears twice; the Daily tab counts it once. \"Asleep (no stage)\" is sleep recorded before stages existed. Record ID is how health4ai avoids duplicates; please leave it."],
          ["Units", "Distance in \(u.distanceLabel), weight in \(u.massLabel), energy in kcal, nutrients in grams."],
          ["Rebuilds", "After some updates health4ai rebuilds the Daily tab from your Health data: it rewrites the data rows in columns A to U, so anything typed into them is replaced, and dated rows left below the rebuilt table are removed. Keep your own notes in another tab or to the right of column U. The Workouts tab is never cleared; workouts are only added, and their type names tidied."],
@@ -105,6 +106,16 @@ final class DailySummaryBuilder {
     /// connect flow requests this set on top of the chosen scope, and SheetsSink checks it
     /// before a pass. Stand hours are in neither scope, which is how build 54 failed.
     static var readTypes: Set<HKSampleType> {
+        SheetsSaveChoices.load().bloodPressure ? dailyTypes.union(bloodPressureTypes) : dailyTypes
+    }
+
+    /// What the Blood pressure tab reads. HealthKit takes permission for the two values, never
+    /// for the reading that pairs them (asking for the correlation type is an exception).
+    static let bloodPressureTypes: Set<HKSampleType> = [HKQuantityType(.bloodPressureSystolic), HKQuantityType(.bloodPressureDiastolic)]
+
+    /// The types that decide where the Daily tab starts. Blood pressure has no Daily column, so
+    /// a first reading older than everything else must not add blank days to that tab.
+    static var dailyTypes: Set<HKSampleType> {
         let base: Set<HKSampleType> = [
             HKQuantityType(.stepCount), HKQuantityType(.distanceWalkingRunning),
             HKQuantityType(.activeEnergyBurned), HKQuantityType(.appleExerciseTime),
@@ -144,8 +155,8 @@ final class DailySummaryBuilder {
         (HKQuantityType(.stepCount), "Steps"), (HKQuantityType(.heartRate), "Heart rate"),
         (HKCategoryType(.sleepAnalysis), "Sleep"), (HKWorkoutType.workoutType(), "Workouts")]
 
-    /// Earliest day worth sweeping on a first connect: the oldest sample of ANY type the sheet
-    /// reads, capped at ten years back so a first sync always finishes. Until 1.0.3 only steps,
+    /// Earliest day worth sweeping on a first connect: the oldest sample of ANY type the Daily
+    /// tab reads, capped at ten years back so a first sync always finishes. Until 1.0.3 only steps,
     /// heart rate, sleep and workouts were asked, so someone whose data came from a scale or an
     /// HRV app started at today and was told "No health data found". THROWS if any type's
     /// query fails (locked device, cancelled background task): starting from the other types'
@@ -154,7 +165,7 @@ final class DailySummaryBuilder {
         let today = calendar.startOfDay(for: now)
         let floor = calendar.date(byAdding: .year, value: -10, to: today)!
         let named = Self.namedHistoryTypes
-        let others = Self.readTypes.subtracting(named.map(\.0)).sorted { $0.identifier < $1.identifier }
+        let others = Self.dailyTypes.subtracting(named.map(\.0)).sorted { $0.identifier < $1.identifier }
         var results: [SweepStart.TypeResult] = []
         var found: [HistoryFound.Entry] = []
         // A cancelled or locked-device pass fails every type; keep the last good record then.
@@ -307,6 +318,26 @@ final class DailySummaryBuilder {
                     SheetCell.number(heart?.averageQuantity()?.doubleValue(for: bpm), decimals: 0),
                     SheetCell.number(heart?.maximumQuantity()?.doubleValue(for: bpm), decimals: 0)]
         }
+    }
+
+    /// Blood pressure tab rows for readings taken in [start, end).
+    func bloodPressureRows(from start: Date, to end: Date) async throws -> [[String]] {
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let d = HKSampleQueryDescriptor(predicates: [.correlation(type: HKCorrelationType(.bloodPressure), predicate: predicate)],
+                                        sortDescriptors: [SortDescriptor(\.startDate)])
+        return try await d.result(for: store).compactMap(bloodPressureRow)
+    }
+
+    /// One reading's row. HealthKit only stores a reading with both values, and its permission
+    /// screen has one switch for the two, so nil (no row) is not expected.
+    func bloodPressureRow(_ reading: HKCorrelation) -> [String]? {
+        func value(_ id: HKQuantityTypeIdentifier) -> Double? {
+            (reading.objects(for: HKQuantityType(id)).first as? HKQuantitySample)?.quantity.doubleValue(for: .millimeterOfMercury())
+        }
+        guard let systolic = value(.bloodPressureSystolic), let diastolic = value(.bloodPressureDiastolic) else { return nil }
+        return [DayKey.string(for: reading.startDate, calendar: calendar), timeFormatter("HH:mm").string(from: reading.startDate),
+                SheetCell.number(systolic, decimals: 0), SheetCell.number(diastolic, decimals: 0),
+                SheetCell.text(reading.sourceRevision.source.name), reading.uuid.uuidString]
     }
 
     /// Clock times as the sheet stores them, whatever the phone's own date settings.

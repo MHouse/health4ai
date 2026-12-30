@@ -32,6 +32,8 @@ final class FakeSheet: SheetsAPI {
     var sleepHeader: [String] = []
     var metrics: [[String]] = []        // Workout metrics rows from row 2
     var metricsHeader: [String] = []
+    var pressure: [[String]] = []       // Blood pressure rows from row 2
+    var pressureHeader: [String] = []
     var tabs: Set<String> = [SheetTabs.daily, SheetTabs.workouts, SheetTabs.about]
     var sleepAppendSizes: [Int] = []
     var workoutAppendSizes: [Int] = []
@@ -80,6 +82,11 @@ final class FakeSheet: SheetsAPI {
             let c = Int(p.col.asciiValue! - 65)
             return metrics.dropFirst(p.first - 2).map { $0.count > c ? $0[c] : "" }
         }
+        if p.tab == SheetTabs.bloodPressure {
+            try hit("readPressureIds")
+            let c = Int(p.col.asciiValue! - 65)
+            return pressure.dropFirst(p.first - 2).map { $0.count > c ? $0[c] : "" }
+        }
         if p.tab == SheetTabs.daily {
             try hit("readDailyColumn")
             let c = Int(p.col.asciiValue! - 65)
@@ -110,6 +117,7 @@ final class FakeSheet: SheetsAPI {
             case SheetTabs.workouts: place(&workouts, r.rows, at: p.first - 2, col: p.col)
             case SheetTabs.sleepStages: if p.first == 1 { sleepHeader = r.rows[0] } else { place(&sleep, r.rows, at: p.first - 2) }
             case SheetTabs.workoutMetrics: if p.first == 1 { metricsHeader = r.rows[0] } else { place(&metrics, r.rows, at: p.first - 2) }
+            case SheetTabs.bloodPressure: if p.first == 1 { pressureHeader = r.rows[0] } else { place(&pressure, r.rows, at: p.first - 2) }
             default: about = r.rows
             }
         }
@@ -141,6 +149,9 @@ final class FakeSheet: SheetsAPI {
         } else if parse(range).tab == SheetTabs.workoutMetrics {
             try hit("appendMetrics")
             if serverError != false { metrics += rows }
+        } else if parse(range).tab == SheetTabs.bloodPressure {
+            try hit("appendPressure")
+            if serverError != false { pressure += rows }
         } else {
             try hit("append"); workoutAppendSizes.append(rows.count)
             if serverError != false { workouts += rows }
@@ -183,6 +194,7 @@ struct FakeSource: SheetsHistorySource {
     var earliestCalls: Int { counter.n }
     let counter = Counter()
     var workoutDays: [Date] = []
+    var pressureDays: [Date] = []
     var emptyBefore: Date?              // days before this come back blank (a gap after the sweep start)
     var sleepNights: [Date] = []        // nights (wake-up dates) with sleep recorded
     var recordsPerNight = 3
@@ -231,6 +243,12 @@ struct FakeSource: SheetsHistorySource {
     }
     func workoutMetricRows(from: Date, to: Date) async throws -> [[String]] {
         try await workoutRows(from: from, to: to).map { Array($0[0...2]) + [$0[6], $0[7], "170", "150", "180"] }
+    }
+    func bloodPressureRows(from: Date, to: Date) async throws -> [[String]] {
+        pressureDays.filter { $0 >= from && $0 < to }.map {
+            let key = DayKey.string(for: $0, calendar: calendar)
+            return [key, "07:05", "118", "76", "Cuff", "bp-\(key)"]
+        }
     }
 }
 
@@ -625,6 +643,7 @@ func runSaveChoiceTests(_ check: (Bool, String) -> Void, calendar cal: Calendar,
     check(late.sleep.count == 33, "sleep_stages_switched_on_mid_pass_filled")
 
     await runWorkoutMetricsTests(check, calendar: cal, at: at)
+    await runBloodPressureTests(check, calendar: cal, at: at)
 
     // Workouts switched off: none added. Switched back on: the ones from while it was off too.
     let w = FakeSheet()
@@ -763,4 +782,75 @@ func runWorkoutMetricsTests(_ check: (Bool, String) -> Void, calendar cal: Calen
         check(a.error == nil && dates(shaky) == kept && shaky.appendCalls == (applied ? 1 : 2),
               "workout_metrics_append_5xx_applied_\(applied)_written_once")
     }
+}
+
+/// "What to save": the Blood pressure tab. It shares its sequencing with Workout metrics, whose
+/// tests above cover a deleted tab, a missing header and a 5xx; these cover what is its own.
+func runBloodPressureTests(_ check: (Bool, String) -> Void, calendar cal: Calendar, at: (String) -> Date) async {
+    func day(_ k: String) -> Date { cal.startOfDay(for: at("\(k)T12:00:00-04:00")) }
+    let current = SheetsProgress(lastWrittenDay: "2026-09-30", historyVersion: HistoryVersion.current)
+    func source(_ readings: [String]) -> FakeSource {
+        var s = FakeSource(earliest: day("2026-09-01"), calendar: cal, workoutDays: [day("2020-01-05"), day("2026-09-29")])
+        s.pressureDays = readings.map(day)
+        return s
+    }
+    func drive(_ sheet: FakeSheet, _ src: FakeSource, progress: SheetsProgress = current, on passDay: String = "2026-09-30",
+               _ configure: (inout SheetsSyncCore) -> Void = { $0.saveBloodPressure = true })
+        async -> (saved: SheetsProgress, error: Error?, result: SheetsPassResult?) {
+        var p = progress, saved = progress
+        var core = SheetsSyncCore(api: sheet, source: src, calendar: cal)
+        core.rebuildExtras = [("About!A1:B1", [["Column", "Meaning"]])]
+        configure(&core)
+        do {
+            let r = try await core.run(spreadsheetId: "s", progress: &p, allowRebuild: true, now: at("\(passDay)T12:00:00-04:00")) { saved = $0 }
+            return (saved, nil, r)
+        } catch { return (saved, error, nil) }
+    }
+    func dates(_ s: FakeSheet) -> [String] { s.pressure.map { $0[0] } }
+
+    // 2016-09-29 is a day past the ten years any sweep goes back.
+    let history = source(["2016-09-29", "2016-09-30", "2021-03-04", "2026-09-30"])
+    let kept = ["2016-09-30", "2021-03-04", "2026-09-30"]
+
+    // Off by default: no tab, no request.
+    let off = FakeSheet()
+    let b0 = await drive(off, history) { _ in }
+    check(b0.error == nil && !off.tabs.contains(SheetTabs.bloodPressure) && off.pressureHeader.isEmpty
+          && !off.ops.contains("readPressureIds") && !off.ops.contains("appendPressure"), "blood_pressure_off_by_default")
+
+    // Switched on for an existing sheet: every reading once, and the other tabs as they were.
+    let on = FakeSheet()
+    let b1 = await drive(on, history)
+    check(b1.error == nil && on.pressureHeader == BloodPressureLayout.header && on.about == [["Column", "Meaning"]]
+          && on.pressure.first == ["2016-09-30", "07:05", "118", "76", "Cuff", "bp-2016-09-30"], "blood_pressure_tab_added_with_header_and_about")
+    check(dates(on) == kept && b1.result?.bloodPressureAdded == 3 && b1.saved.bloodPressureThrough == "2026-09-30",
+          "blood_pressure_first_fill_complete")
+    check(on.daily == off.daily && on.workouts == off.workouts && !on.workouts.isEmpty, "blood_pressure_leaves_other_tabs_alone")
+    let same = await drive(on, history, progress: b1.saved)
+    check(same.error == nil && dates(on) == kept && same.result?.bloodPressureAdded == 0, "blood_pressure_repeat_pass_adds_none")
+
+    // The next day: the new reading, and one the cuff handed over five days late.
+    let b2 = await drive(on, source(["2016-09-30", "2021-03-04", "2026-09-26", "2026-09-30", "2026-10-01"]), progress: b1.saved, on: "2026-10-01")
+    check(b2.error == nil && dates(on) == kept + ["2026-09-26", "2026-10-01"] && b2.saved.bloodPressureThrough == "2026-10-01",
+          "blood_pressure_incremental_adds_new_and_late_once")
+
+    // No readings, or access denied (Health answers both with nothing): not marked done.
+    let none = FakeSheet()
+    let n1 = await drive(none, source([]))
+    check(n1.error == nil && none.pressure.isEmpty && n1.saved.bloodPressureThrough == nil, "blood_pressure_none_not_marked_done")
+    let n2 = await drive(none, history, progress: n1.saved)
+    check(n2.error == nil && dates(none) == kept, "blood_pressure_filled_once_readable")
+
+    // Workout metrics already up to date: blood pressure still gets its whole history.
+    var metricsDone = current; metricsDone.workoutMetricsThrough = "2026-09-30"
+    let both = FakeSheet(); both.tabs.insert(SheetTabs.workoutMetrics)
+    let b3 = await drive(both, history, progress: metricsDone) { $0.saveWorkoutMetrics = true; $0.saveBloodPressure = true }
+    check(b3.error == nil && dates(both) == kept && b3.result?.workoutMetricsAdded == 1, "blood_pressure_progress_is_its_own")
+
+    // Switched on while a pass was already running: that pass fills it.
+    let late = FakeSheet()
+    _ = await drive(late, history) {
+        $0.latestChoices = { SaveChoiceFlags(workouts: true, sleepStages: false, workoutsCatchUp: false, bloodPressure: true) }
+    }
+    check(dates(late) == kept, "blood_pressure_switched_on_mid_pass_filled")
 }

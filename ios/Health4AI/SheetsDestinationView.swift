@@ -260,6 +260,8 @@ struct SheetsSaveChoicesSection: View {
     @State private var nutrition = SheetsDestinationState.load()?.nutritionEnabled == true
     @State private var consentError: String?
     @State private var requestingNutrition = false
+    @State private var bloodPressureError: String?
+    @State private var requestingBloodPressure = false
     private let disclosure = "Adds up to 10 years of calories, protein, fat, carbs and fiber. Anyone with access to this Google Sheet can see them."
     /// Switched on here, and the pass that fills it has not finished yet.
     @State private var filling: [String: UUID] = [:]
@@ -276,11 +278,14 @@ struct SheetsSaveChoicesSection: View {
             if let consentError { StatusLine(text: consentError, symbol: "exclamationmark.triangle", tint: .orange) }
             toggle("Workouts", \.workouts)
             toggle("Workout metrics", \.workoutMetrics)
+            toggle("Blood pressure", \.bloodPressure)
+                .disabled(requestingBloodPressure)
+            if let bloodPressureError { StatusLine(text: bloodPressureError, symbol: "exclamationmark.triangle", tint: .orange) }
             toggle("Sleep stages", \.sleepStages)
         } header: {
             Text("What to save")
         } footer: {
-            Text("Workout metrics adds a tab with each workout's average cadence in steps per minute and its average and maximum heart rate, going back up to 10 years. Sleep stages adds a tab with each stretch of sleep and its stage: in bed, awake, core, deep or REM. Turning something off stops new rows; nothing already in your sheet is removed.")
+            Text("Workout metrics adds a tab with each workout's average cadence in steps per minute and its average and maximum heart rate, going back up to 10 years. Blood pressure adds a tab with your readings, going back up to 10 years; anyone with access to this Google Sheet can see them. Sleep stages adds a tab with each stretch of sleep and its stage: in bed, awake, core, deep or REM. Turning something off stops new rows; nothing already in your sheet is removed.")
         }
     }
 
@@ -346,15 +351,35 @@ struct SheetsSaveChoicesSection: View {
         Binding(
             get: { choices[keyPath: key] },
             set: { on in
-                var updated = SheetsSaveChoices.load()   // the latest, not this view's copy
-                if key == \.workouts, on, !updated.workouts { updated.workoutsCatchUp = true }
-                updated[keyPath: key] = on
-                updated.save()
-                choices = updated
-                // Fill the newly chosen tab now rather than at the next background sync.
-                if on { fill(title, key) } else { filling[title] = nil }
+                if key == \.bloodPressure, on { askThenSaveBloodPressure(title); return }
+                save(title, key, on)
             }
         )
+    }
+
+    private func save(_ title: String, _ key: WritableKeyPath<SheetsSaveChoices, Bool>, _ on: Bool) {
+        var updated = SheetsSaveChoices.load()   // the latest, not this view's copy
+        if key == \.workouts, on, !updated.workouts { updated.workoutsCatchUp = true }
+        updated[keyPath: key] = on
+        updated.save()
+        choices = updated
+        // Fill the newly chosen tab now rather than at the next background sync.
+        if on { fill(title, key) } else { filling[title] = nil }
+    }
+
+    /// Saved only once Health has asked for both values: a saved choice whose types were never
+    /// asked about stops every sync until they are.
+    private func askThenSaveBloodPressure(_ title: String) {
+        guard !requestingBloodPressure else { return }
+        bloodPressureError = nil
+        requestingBloodPressure = true
+        Task { @MainActor in
+            defer { requestingBloodPressure = false }
+            do {
+                try await HealthKitManager.shared.requestAuthorization(adding: DailySummaryBuilder.bloodPressureTypes)
+                save(title, \.bloodPressure, true)
+            } catch { bloodPressureError = error.localizedDescription }
+        }
     }
 }
 

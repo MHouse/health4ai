@@ -209,15 +209,18 @@ mutate "sleep assumes an About tab"    'if !rebuildExtras.isEmpty { _ = try awai
 mutate "daily overlap under a week"     'static let overlapDays = 7' 'static let overlapDays = 6' sync
 mutate "workout metrics on by default" 'var saveWorkoutMetrics = false' 'var saveWorkoutMetrics = true' sync
 mutate "workout metrics not deduped"   'let fresh = rows.filter { !known.contains($0[ids.index]) }' 'let fresh = rows.filter { _ in true || known.isEmpty }' sync
-mutate "metrics header not written"    'try await api.writeRanges(spreadsheetId: id, header + rebuildExtras)' 'try await api.writeRanges(spreadsheetId: id, rebuildExtras)' sync
-mutate "deleted metrics tab not refilled" 'progress.workoutMetricsThrough = nil
+mutate "metrics header not written"    'try await api.writeRanges(spreadsheetId: id, headerRow + rebuildExtras)' 'try await api.writeRanges(spreadsheetId: id, rebuildExtras)' sync
+mutate "deleted metrics tab not refilled" 'progress[keyPath: through] = nil
             persist(progress)' 'persist(progress)' sync
-mutate "metrics refill not saved first" 'progress.workoutMetricsThrough = nil
-            persist(progress)' 'progress.workoutMetricsThrough = nil' sync
-mutate "empty metrics read marked done" 'let rows = try await source.workoutMetricRows(from: start, to: tomorrow)' 'let rows = try await source.workoutMetricRows(from: start, to: tomorrow)
-        progress.workoutMetricsThrough = DayKey.string(for: today, calendar: calendar); persist(progress)' sync
-mutate "metrics overlap only two days" 'start = min(calendar.date(byAdding: .day, value: -Self.overlapDays, to: through)!, today)' 'start = min(calendar.date(byAdding: .day, value: -2, to: through)!, today)' sync
+mutate "metrics refill not saved first" 'progress[keyPath: through] = nil
+            persist(progress)' 'progress[keyPath: through] = nil' sync
+mutate "empty metrics read marked done" 'let rows = try await read(start, tomorrow)' 'let rows = try await read(start, tomorrow)
+        progress[keyPath: through] = DayKey.string(for: today, calendar: calendar); persist(progress)' sync
+mutate "metrics overlap only two days" 'start = min(calendar.date(byAdding: .day, value: -Self.overlapDays, to: last)!, today)' 'start = min(calendar.date(byAdding: .day, value: -2, to: last)!, today)' sync
 mutate "cadence without steps is 0"    'guard let steps, steps > 0, duration > 0 else { return nil }' 'guard let steps, steps > 0, duration > 0 else { return 0 }'
 mutate "metrics sent as text"          'SheetTabs.workoutMetrics: [5, 6, 7],' 'SheetTabs.workoutMetrics: [],'
+mutate "blood pressure on by default"  'var saveBloodPressure = false' 'var saveBloodPressure = true' sync
+mutate "blood pressure shares progress" 'through: \.bloodPressureThrough' 'through: \.workoutMetricsThrough' sync
+mutate "blood pressure sent as text"   'SheetTabs.bloodPressure: [2, 3],' 'SheetTabs.bloodPressure: [],'
 echo "survivors: $survivors"
 [ "$survivors" -eq 0 ]

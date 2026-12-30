@@ -131,6 +131,15 @@ enum WorkoutMetricsLayout {
     }
 }
 
+// MARK: - Blood pressure tab
+
+enum BloodPressureLayout {
+    static let header = ["Date", "Time", "Systolic (mmHg)", "Diastolic (mmHg)", "Source", "Record ID"]
+    /// Column of the record ID, which is how a pass avoids writing a reading twice.
+    static let idColumn = "F"
+    static let idIndex = 5
+}
+
 // MARK: - Day keys
 
 enum DayKey {
@@ -572,6 +581,7 @@ enum SheetSchema {
         SheetTabs.workouts: [3, 4, 5],       // Duration, Active energy, Distance
         SheetTabs.sleepStages: [4],          // Duration (min)
         SheetTabs.workoutMetrics: [5, 6, 7], // Avg cadence, Avg HR, Max HR
+        SheetTabs.bloodPressure: [2, 3],     // Systolic, Diastolic
     ]
 }
 

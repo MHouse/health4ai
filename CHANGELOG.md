@@ -11,6 +11,8 @@ On `main`, for the version after 1.0.12.
   Motion is on.
 - Google Sheets: add a **Workout metrics** tab with each workout's average cadence and its average and maximum heart rate.
   Off by default; turn it on under **What to save**.
+- Google Sheets: add a **Blood pressure** tab with one row per reading. Off by default; turning it on under
+  **What to save** asks for Health access to blood pressure.
 
 ## Unreleased
 
